@@ -373,6 +373,106 @@ figcaption {
   border: 0;
 }
 
+/* ---- Scroll animation (reconfigurable.html, run by reconfig/reconfig.js) ---- */
+
+/* The section is tall so there is room to scroll; the stage sticks to the
+   screen while it scrolls past. The scroll length per robot is set here. */
+.morph {
+  position: relative;
+  height: 700vh;
+}
+
+.morph-stage {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100svh; /* doesn't jump when a phone's address bar hides */
+  overflow: hidden;
+}
+
+.morph-view,
+.morph-view canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.morph-steps.cad-tabs {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  justify-content: center;
+  border: 0;
+  max-width: calc(100% - 32px);
+}
+
+.morph-steps button[aria-current="step"] {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.morph-cards {
+  position: absolute;
+  left: max(20px, calc((100% - 1120px) / 2 + 20px));
+  bottom: 40px;
+  width: min(340px, calc(100% - 40px));
+}
+
+.morph-card {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  opacity: 0;
+  transform: translateY(12px);
+  transition: opacity 0.35s, transform 0.35s;
+  pointer-events: none;
+}
+
+.morph-card.is-active {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+.morph-caption {
+  min-height: 3.2em;
+  margin: 0;
+  padding: 10px 14px;
+}
+
+.morph-status {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  max-width: calc(100% - 40px);
+  text-align: center;
+}
+
+.morph-status:empty {
+  display: none;
+}
+
+/* Phones and narrow windows: the card goes along the bottom */
+@media (max-width: 700px) {
+  .morph-cards {
+    left: 16px;
+    bottom: 72px; /* clear of the floating dark/light button */
+    width: calc(100% - 32px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .morph-card {
+    transition: none;
+  }
+}
+
 /* ---- Previous / next project ---- */
 
 .pager {

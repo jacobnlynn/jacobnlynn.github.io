@@ -1,1 +1,9 @@
 original_images/
+# Raw CAD exports (20-30 MB each). tools/build_reconfig.py turns the STLs into
+# reconfig/parts.glb + reconfig/anim.json, which are what the site uses.
+models/*.stl
+models/dog.glb
+models/arms.glb
+models/rover.glb
+models/swerve.glb
+__pycache__/
