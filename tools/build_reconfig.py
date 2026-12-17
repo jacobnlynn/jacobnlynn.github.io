@@ -418,17 +418,21 @@ def fit_robots():
     return robots, designs
 
 
-def clip_mesh(verts, faces, axis, cut):
-    """The part of a mesh on the far side of the plane x.axis = cut (triangles cut exactly)."""
+def subtract_mesh(verts, faces, other_v, other_f, tol=0.8):
+    """The surface of a mesh that the other mesh does not cover (farther than tol mm from it).
+    Distance is measured at the vertices and each triangle is cut where it crosses tol, so
+    neighbouring triangles are cut at the same point on their shared edge and no cracks open."""
+    area = area_volume(other_v, other_f)[0]
+    pts, _ = sample_surface(other_v, other_f, int(min(4e6, area / 0.03)))
+    dist = cKDTree(pts).query(verts)[0] - tol
     out = []
-    for tri in verts[faces]:
-        d = tri @ axis - cut
+    for tri, d in zip(verts[faces], dist[faces]):
         if (d >= 0).all():
             out.append(tri)
             continue
         if (d < 0).all():
             continue
-        poly = []                                   # Sutherland-Hodgman against one plane
+        poly = []
         for i in range(3):
             p, q, dp, dq = tri[i], tri[(i + 1) % 3], d[i], d[(i + 1) % 3]
             if dp >= 0:
@@ -438,9 +442,8 @@ def clip_mesh(verts, faces, axis, cut):
         for k in range(1, len(poly) - 1):
             out.append(np.array([poly[0], poly[k], poly[k + 1]]))
     v, bodies = split_bodies(np.array(out))
-    # drop crumbs: small features the plane happened to slice through
     areas = [area_volume(v, f)[0] for f in bodies]
-    f = np.concatenate([f for f, a in zip(bodies, areas) if a > 0.02 * sum(areas)])
+    f = np.concatenate([f for f, a in zip(bodies, areas) if a > 0.01 * sum(areas)])
     used = np.unique(f)
     remap = np.full(len(v), -1)
     remap[used] = np.arange(len(used))
@@ -462,20 +465,13 @@ def split_gearboxes(robots, designs):
                 best = fit
     Rf, tf, rms = icp(ds["src"], tgt, best[0], best[1], 20, 40)
     placed = ds["v"] @ Rf.T + tf
-    # the double is longer than the single along one axis; the gearbox is the extra length
-    _, U = np.linalg.eigh(np.cov(dd["v"].T))
-    gaps = []
-    for k in range(3):
-        a = U[:, k]
-        gaps += [(dd["v"] @ a).max() - (placed @ a).max(), (placed @ a).min() - (dd["v"] @ a).min()]
-    k = int(np.argmax(gaps))
-    axis = U[:, k // 2] * (1 if k % 2 == 0 else -1)
-    cut = (placed @ axis).max() - 1.0                      # 1 mm overlap so no gap shows
-    gv, gf = clip_mesh(dd["v"], dd["f"], axis, cut)
+    # the gearbox is whatever the double has that the single housing does not, so the single +
+    # gearbox put back together is exactly the double housing
+    gv, gf = subtract_mesh(dd["v"], dd["f"], placed, ds["f"])
     og = surface_centroid(gv, gf)
     gv = gv - og
-    print(f"gearbox: single housing fits the double to {rms:.2f} mm; stage is {max(gaps):.0f} mm long, "
-          f"{len(gf)} tris")
+    print(f"gearbox: single housing fits the double to {rms:.2f} mm; gearbox is "
+          f"{np.ptp(gv, axis=0).round()} mm, {len(gf)} tris")
     DESIGNS.append(("gearbox", 0, 0, "gearbox", "simplify", GEARBOX_TRIS))
     designs.append(dict(name="gearbox", v=gv, f=gf, src=sample_surface(gv, gf, 3000)[0], syms=[np.eye(3)]))
     gi = len(designs) - 1
