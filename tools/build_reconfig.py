@@ -3,23 +3,28 @@ dog -> bimanual arms -> rover -> swerve).
 
 Input: the four CAD exports in models/ (binary STL, mm, Y up; one merged mesh each).
 Output (in reconfig/):
-  parts.glb   one small mesh per part design (15 designs, ~20k triangles in total)
+  parts.glb   one small mesh per part design (~20k triangles in total)
   anim.json   where every part sits in every robot, and how it travels between robots
 
 What it does:
   1. Splits each STL into its solid bodies and sorts them into the 15 part designs (matched by
      surface area and volume).
   2. Finds each part's position and rotation in each robot (PCA guess + ICP fit to the design).
-  3. Makes one light mesh per design: perforated plates become solid blocks, pegboard parts get
-     their holes filled (voxel closing), everything else is simplified.
+     Each double housing is split into a single housing + a gearbox stage, so all 12 actuators
+     are the same piece in every robot and gearboxes come and go on their own.
+  3. Makes one light mesh per design: perforated plates become solid blocks, round caps become
+     cylinders, pegboard parts get their holes filled (voxel closing), the rest is simplified.
   4. Pairs parts between consecutive robots by shortest travel. The 12 actuators always carry
-     over; boards and caps that sit on an actuator ride along with it. Unpaired parts fly out
-     or in.
+     over; boards, gearboxes and caps that sit on an actuator ride along with it. Linkage pieces
+     (rectangles, discs) can stand in for one another, morphing to their new size on the way.
+     Unpaired parts fly out or in.
   5. Writes the timing and paths, so the page only has to interpolate.
 
 Needs numpy, scipy, scikit-image and fast-simplification:
     pip install numpy scipy scikit-image fast-simplification
-    python tools/build_reconfig.py            (add --qa DIR to save before/after renders; needs mujoco + pillow)
+    python tools/build_reconfig.py
+  options: --qa DIR       save before/after renders of every design (needs mujoco + pillow)
+           --cache FILE   reuse the slow pose fitting from an earlier run (delete FILE when the CAD changes)
 """
 import itertools, json, os, struct, sys
 import numpy as np
@@ -63,7 +68,14 @@ DESIGNS = [
     ("board",             7767,   5865, "board",     "simplify", 2100),
     ("cap_solid",         8851,  37601, "detail",    "cylinder",   48),
 ]
-SWAP_PENALTY = 80.0   # mm: extra cost for an actuator that has to change housing type
+# Linkage pieces that can stand in for one another between robots (the rest only pair with
+# their own design). Blocks morph into blocks and cylinders into cylinders on the way.
+FAMILY = {
+    "leg_tube": "rect", "plate_wide": "rect", "plate_link": "rect",
+    "cap_perforated": "disc", "disc_perforated": "disc", "disc_output": "disc", "cap_solid": "disc",
+}
+SHAPE_PENALTY = 30.0   # mm: extra cost for a linkage piece that has to change shape
+GEARBOX_TRIS = 1600    # triangle budget for the gearbox stage cut off the double housing
 RNG = np.random.default_rng(7)
 
 
@@ -106,7 +118,7 @@ def surface_centroid(verts, faces):
 
 def classify(area, vol):
     for i, (name, a, v, *_rest) in enumerate(DESIGNS):
-        if abs(area - a) / a < 3e-3 and abs(vol - v) / v < 3e-3:
+        if a and abs(area - a) / a < 3e-3 and abs(vol - v) / v < 3e-3:
             return i
     raise ValueError(f"unknown part: area {area:.0f} mm^2, volume {vol:.0f} mm^3 (add it to DESIGNS)")
 
@@ -338,8 +350,26 @@ def spread(n, start, span):
 
 def main():
     qa_dir = sys.argv[sys.argv.index("--qa") + 1] if "--qa" in sys.argv else None
+    cache = sys.argv[sys.argv.index("--cache") + 1] if "--cache" in sys.argv else None
     os.makedirs(OUT, exist_ok=True)
+    if cache and os.path.exists(cache):
+        import pickle
+        robots, designs = pickle.load(open(cache, "rb"))
+        print("pose fitting loaded from", cache)
+    else:
+        robots, designs = fit_robots()
+        if cache:
+            import pickle
+            pickle.dump((robots, designs), open(cache, "wb"))
+    build(robots, designs, qa_dir)
 
+
+def design_index(name):
+    return next(i for i, d in enumerate(DESIGNS) if d[0] == name)
+
+
+def fit_robots():
+    """Steps 1-2: split the STLs, sort the parts into designs, fit every part's pose."""
     # 1. split and classify ------------------------------------------------
     robots = []
     for key, title, rel in ROBOTS:
@@ -385,25 +415,115 @@ def main():
             p["R"], p["t"], p["rms"] = R, t, rms
             worst = max(worst, rms)
     print(f"pose fit: worst rms {worst:.2f} mm")
+    return robots, designs
+
+
+def clip_mesh(verts, faces, axis, cut):
+    """The part of a mesh on the far side of the plane x.axis = cut (triangles cut exactly)."""
+    out = []
+    for tri in verts[faces]:
+        d = tri @ axis - cut
+        if (d >= 0).all():
+            out.append(tri)
+            continue
+        if (d < 0).all():
+            continue
+        poly = []                                   # Sutherland-Hodgman against one plane
+        for i in range(3):
+            p, q, dp, dq = tri[i], tri[(i + 1) % 3], d[i], d[(i + 1) % 3]
+            if dp >= 0:
+                poly.append(p)
+            if (dp >= 0) != (dq >= 0):
+                poly.append(p + (q - p) * (dp / (dp - dq)))
+        for k in range(1, len(poly) - 1):
+            out.append(np.array([poly[0], poly[k], poly[k + 1]]))
+    v, bodies = split_bodies(np.array(out))
+    # drop crumbs: small features the plane happened to slice through
+    areas = [area_volume(v, f)[0] for f in bodies]
+    f = np.concatenate([f for f, a in zip(bodies, areas) if a > 0.02 * sum(areas)])
+    used = np.unique(f)
+    remap = np.full(len(v), -1)
+    remap[used] = np.arange(len(used))
+    return v[used], remap[f]
+
+
+def split_gearboxes(robots, designs):
+    """The double housing is the single housing with a gearbox stage on one end. Replace every
+    double by a single housing + a separate gearbox part. Returns the gearbox design index."""
+    di_d, di_s = design_index("actuator_double"), design_index("actuator_single")
+    dd, ds = designs[di_d], designs[di_s]
+    tgt = Target(dd["v"], dd["f"], 20000)
+    lo, hi = dd["v"].min(0), dd["v"].max(0)
+    best = None
+    for R0 in Rot.create_group("O").as_matrix():          # CAD parts sit square to the axes
+        for o in itertools.product([0.3, 0.5, 0.7], repeat=3):
+            fit = icp(ds["src"], tgt, R0, lo + (hi - lo) * np.array(o), 10, 10)
+            if best is None or fit[2] < best[2]:
+                best = fit
+    Rf, tf, rms = icp(ds["src"], tgt, best[0], best[1], 20, 40)
+    placed = ds["v"] @ Rf.T + tf
+    # the double is longer than the single along one axis; the gearbox is the extra length
+    _, U = np.linalg.eigh(np.cov(dd["v"].T))
+    gaps = []
+    for k in range(3):
+        a = U[:, k]
+        gaps += [(dd["v"] @ a).max() - (placed @ a).max(), (placed @ a).min() - (dd["v"] @ a).min()]
+    k = int(np.argmax(gaps))
+    axis = U[:, k // 2] * (1 if k % 2 == 0 else -1)
+    cut = (placed @ axis).max() - 1.0                      # 1 mm overlap so no gap shows
+    gv, gf = clip_mesh(dd["v"], dd["f"], axis, cut)
+    og = surface_centroid(gv, gf)
+    gv = gv - og
+    print(f"gearbox: single housing fits the double to {rms:.2f} mm; stage is {max(gaps):.0f} mm long, "
+          f"{len(gf)} tris")
+    DESIGNS.append(("gearbox", 0, 0, "gearbox", "simplify", GEARBOX_TRIS))
+    designs.append(dict(name="gearbox", v=gv, f=gf, src=sample_surface(gv, gf, 3000)[0], syms=[np.eye(3)]))
+    gi = len(designs) - 1
+    for rob in robots:
+        extra = []
+        for p in rob["parts"]:
+            if p["design"] == di_d:
+                Rd, td = p["R"], p["t"]
+                p["design"], p["R"], p["t"] = di_s, Rd @ Rf, Rd @ tf + td
+                extra.append(dict(design=gi, R=Rd, t=td + Rd @ og, faces=None))
+        rob["parts"] += extra
+    return gi
+
+
+def build(robots, designs, qa_dir):
+    """Steps 3-6: web meshes, pairing, choreography, output."""
+    split_gearboxes(robots, designs)
+    used = sorted({p["design"] for rob in robots for p in rob["parts"]})
 
     # 3. web meshes ------------------------------------------------------------
     for di, (d, (name, *_r, make, budget)) in enumerate(zip(designs, DESIGNS)):
+        if di not in used:
+            continue
+        d["prim"] = make if make in ("box", "cylinder") else None
         if make in ("box", "cylinder"):
             wv, wf, axes = obb_box(d["v"]) if make == "box" else fit_cylinder(d["v"], budget)
-            # re-centre on the block/cylinder's own middle so its symmetries are exact
+            # Put the block/cylinder square in its own frame, centred: blocks with x = longest
+            # side, z = thinnest; cylinders with y along the axis. Then any two blocks (or two
+            # cylinders) differ only by a stretch, which is how they morph into each other.
             o = (wv.min(0) + wv.max(0)) / 2 if make == "box" else wv[-2:].mean(0)
-            wv = wv - o
-            d["src"] = d["src"] - o
+            if make == "box":
+                M = axes[:, ::-1].copy()
+                if np.linalg.det(M) < 0:
+                    M[:, 2] *= -1
+                d["syms"] = [np.diag(s).astype(float) for s in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1])]
+            else:
+                M = np.stack([axes[:, 1], axes[:, 0], np.cross(axes[:, 1], axes[:, 0])], 1)
+                flip = np.diag([1.0, -1.0, -1.0])
+                spins = [Rot.from_rotvec([0, 2 * np.pi * k / budget, 0]).as_matrix() for k in range(budget)]
+                d["syms"] = spins + [S @ flip for S in spins]
+            wv = (wv - o) @ M
+            d["src"] = (d["src"] - o) @ M
             for rob in robots:
                 for p in rob["parts"]:
                     if p["design"] == di:
                         p["t"] = p["t"] + p["R"] @ o
-            if make == "box":     # half turns about each box axis
-                d["syms"] = [axes @ np.diag(s) @ axes.T for s in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1])]
-            else:                 # any turn about the axis (in steps of one side), either way up
-                flip = Rot.from_rotvec(np.pi * axes[:, 1]).as_matrix()
-                spins = [Rot.from_rotvec(axes[:, 0] * 2 * np.pi * k / budget).as_matrix() for k in range(budget)]
-                d["syms"] = spins + [S @ flip for S in spins]
+                        p["R"] = p["R"] @ M
+            d["size"] = np.ptp(wv, axis=0)
         elif make == "close":
             wv, wf = simplify(*voxel_close(d["v"], d["f"]), budget)
         else:
@@ -427,21 +547,35 @@ def main():
         center = (lo + hi) / 2 + [0, rob["ground"], 0]
         rob["camera"] = dict(center=vec(center), radius=round(float(np.linalg.norm(hi - lo) / 2000), 4))
 
-    # attachments: which actuator each small part sits on (within 1.5 mm)
+    # attachments: which actuator each small part sits on (within 1.5 mm). Gearboxes first;
+    # then a cap sitting on a gearbox counts as sitting on that gearbox's actuator.
     act_designs = [i for i, d in enumerate(DESIGNS) if d[3] == "actuator"]
+    gear = design_index("gearbox")
     carried_designs = [i for i, d in enumerate(DESIGNS) if d[3] in ("board", "detail")]
+
+    def surface(p):
+        return designs[p["design"]]["src"] @ p["R"].T + p["p"]
+
     for rob in robots:
-        acts = [k for k, p in enumerate(rob["parts"]) if p["design"] in act_designs]
-        trees = {k: cKDTree(designs[rob["parts"][k]["design"]]["src"] @ rob["parts"][k]["R"].T
-                            + rob["parts"][k]["p"]) for k in acts}
-        for p in rob["parts"]:
-            p["on"] = None
+        parts = rob["parts"]
+        acts = [k for k, p in enumerate(parts) if p["design"] in act_designs]
+        trees = {k: cKDTree(surface(parts[k])) for k in acts}
+
+        def nearest(p, mounts):
+            pts = surface(p)[::10]
+            dist = {k: trees[k].query(pts)[0].min() for k in mounts}
+            k = min(dist, key=dist.get)
+            return k if dist[k] < 1.5 else None
+
+        for p in parts:
+            p["on"] = nearest(p, acts) if p["design"] == gear else None
+        gears = [k for k, p in enumerate(parts) if p["design"] == gear]
+        for k in gears:
+            trees[k] = cKDTree(surface(parts[k]))
+        for p in parts:
             if p["design"] in carried_designs:
-                pts = designs[p["design"]]["src"][::10] @ p["R"].T + p["p"]
-                dist = {k: trees[k].query(pts)[0].min() for k in acts}
-                k = min(dist, key=dist.get)
-                if dist[k] < 1.5:
-                    p["on"] = k
+                k = nearest(p, acts + gears)
+                p["on"] = parts[k]["on"] if k is not None and k in gears else k
 
     # 4. pair parts between consecutive robots ----------------------------------
     transitions = []
@@ -449,16 +583,16 @@ def main():
         pairs = {}   # index in A -> index in B
         ia = [k for k, p in enumerate(A["parts"]) if p["design"] in act_designs]
         ib = [k for k, p in enumerate(B["parts"]) if p["design"] in act_designs]
-        C = np.array([[np.linalg.norm(A["parts"][i]["p"] - B["parts"][j]["p"]) +
-                       (SWAP_PENALTY if A["parts"][i]["design"] != B["parts"][j]["design"] else 0)
-                       for j in ib] for i in ia])
+        C = np.array([[np.linalg.norm(A["parts"][i]["p"] - B["parts"][j]["p"]) for j in ib] for i in ia])
         for r, c in zip(*linear_sum_assignment(C)):
             pairs[ia[r]] = ib[c]
-        for di in range(len(DESIGNS)):
-            if di in act_designs:
-                continue
-            la = [k for k, p in enumerate(A["parts"]) if p["design"] == di]
-            lb = [k for k, p in enumerate(B["parts"]) if p["design"] == di]
+        groups = {}
+        for di in used:
+            if di not in act_designs:
+                groups.setdefault(FAMILY.get(DESIGNS[di][0], DESIGNS[di][0]), []).append(di)
+        for group in groups.values():
+            la = [k for k, p in enumerate(A["parts"]) if p["design"] in group]
+            lb = [k for k, p in enumerate(B["parts"]) if p["design"] in group]
             # parts riding on the same actuator stay together
             for i in list(la):
                 on = A["parts"][i]["on"]
@@ -471,7 +605,9 @@ def main():
                         lb.remove(j)
                         break
             if la and lb:
-                C = np.array([[np.linalg.norm(A["parts"][i]["p"] - B["parts"][j]["p"]) for j in lb] for i in la])
+                C = np.array([[np.linalg.norm(A["parts"][i]["p"] - B["parts"][j]["p"]) +
+                               (SHAPE_PENALTY if A["parts"][i]["design"] != B["parts"][j]["design"] else 0)
+                               for j in lb] for i in la])
                 for r, c in zip(*linear_sum_assignment(C)):
                     pairs[la[r]] = lb[c]
 
@@ -482,7 +618,7 @@ def main():
             if i in pairs:
                 pb = B["parts"][pairs[i]]
                 syms = designs[pb["design"]]["syms"]
-                RB = smallest_turn(pa["R"], pb["R"], syms) if pa["design"] == pb["design"] else pb["R"]
+                RB = smallest_turn(pa["R"], pb["R"], syms)
                 probe = designs[pa["design"]]["probe"]
                 still = (pa["design"] == pb["design"] and cKDTree(probe @ RB.T + pb["p"]).query(
                     probe @ pa["R"].T + pa["p"])[0].mean() < 1.5)
@@ -491,6 +627,9 @@ def main():
                 pb["R"] = RB   # the next transition starts from exactly this pose
                 tr = dict(kind="stay" if still else "move", tA=pa["design"], tB=pb["design"],
                           pA=pa["p"], RA=pa["R"], pB=pb["p"], RB=RB, a=i, b=pairs[i])
+                da, db = designs[pa["design"]], designs[pb["design"]]
+                if pa["design"] != pb["design"] and da["prim"] and da["prim"] == db["prim"]:
+                    tr["morph"] = db["size"] / da["size"]   # stretch A's shape into B's
             else:
                 tr = dict(kind="out", tA=pa["design"], pA=pa["p"], RA=pa["R"], a=i)
             index_a[i] = len(tracks)
@@ -518,9 +657,11 @@ def main():
                     tr["relB"] = (car["RB"].T @ (tr["pB"] - car["pB"]), car["RB"].T @ tr["RB"])
 
         # timing: leavers first (outermost first), then movers, then arrivals (innermost first)
-        outs = sorted([t for t in tracks if t["kind"] == "out"], key=lambda t: -np.linalg.norm(t["pA"]))
+        outs = sorted([t for t in tracks if t["kind"] == "out"],
+                      key=lambda t: (t["tA"] != gear, -np.linalg.norm(t["pA"])))
         moves = sorted([t for t in tracks if t["kind"] == "move"], key=lambda t: np.linalg.norm(t["pB"] - t["pA"]))
-        ins = sorted([t for t in tracks if t["kind"] == "in"], key=lambda t: np.linalg.norm(t["pB"]))
+        ins = sorted([t for t in tracks if t["kind"] == "in"],
+                     key=lambda t: (t["tB"] == gear, np.linalg.norm(t["pB"])))
         for t, s in zip(outs, spread(len(outs), 0.0, 0.2)):
             t["s"], t["d"] = s, 0.32
         for t, s in zip(moves, spread(len(moves), 0.18, 0.22)):
@@ -538,9 +679,11 @@ def main():
         for t in tracks:
             o = dict(k=t["kind"])
             if "tA" in t:
-                o["tA"], o["pA"], o["qA"] = t["tA"], vec(t["pA"]), quat(t["RA"])
+                o["tA"], o["pA"], o["qA"] = used.index(t["tA"]), vec(t["pA"]), quat(t["RA"])
             if "tB" in t:
-                o["tB"], o["pB"], o["qB"] = t["tB"], vec(t["pB"]), quat(t["RB"])
+                o["tB"], o["pB"], o["qB"] = used.index(t["tB"]), vec(t["pB"]), quat(t["RB"])
+            if "morph" in t:
+                o["m"] = [round(float(x), 4) for x in t["morph"]]
             if t["kind"] in ("out", "in", "move"):
                 o["s"], o["d"] = round(t["s"], 4), round(t["d"], 4)
             if t["kind"] in ("out", "in"):
@@ -548,6 +691,11 @@ def main():
                 radial = np.array([p[0], 0.0, p[2]])
                 n = np.linalg.norm(radial)
                 direction = (radial / n if n > 30 else RNG.normal(size=3) * [1, 0, 1]) + [0, 0.8, 0]
+                rob, part = (A, A["parts"][t["a"]]) if t["kind"] == "out" else (B, B["parts"][t["b"]])
+                if part["design"] == gear and part["on"] is not None:
+                    # gearboxes slide straight off (or on) along their actuator's axis first
+                    pull = part["p"] - rob["parts"][part["on"]]["p"]
+                    direction = 2 * pull / np.linalg.norm(pull) + 0.5 * direction
                 direction /= np.linalg.norm(direction)
                 o["fly"] = vec(direction * 1800)
                 axis = RNG.normal(size=3)
@@ -571,21 +719,22 @@ def main():
                                                      ("stay", "move", "ride", "out", "in")))
 
     # 6. write files ------------------------------------------------------------
-    write_glb(os.path.join(OUT, "parts.glb"), designs)
+    out_designs = [designs[i] for i in used]
+    write_glb(os.path.join(OUT, "parts.glb"), out_designs)
     anim = dict(
-        version=1,
-        designs=[dict(name=d[0], kind=d[3]) for d in DESIGNS],
+        version=2,
+        designs=[dict(name=DESIGNS[i][0], kind=DESIGNS[i][3]) for i in used],
         robots=[dict(key=r["key"], title=r["title"], ground=round(r["ground"] / 1000, 5), camera=r["camera"])
                 for r in robots],
         transitions=transitions,
     )
     with open(os.path.join(OUT, "anim.json"), "w") as fh:
         json.dump(anim, fh, separators=(",", ":"))
-    total = sum(len(d["wf"]) for d in designs)
+    total = sum(len(d["wf"]) for d in out_designs)
     print(f"wrote reconfig/parts.glb ({os.path.getsize(os.path.join(OUT, 'parts.glb')) / 1e3:.0f} kB, "
           f"{total} tris) and reconfig/anim.json ({os.path.getsize(os.path.join(OUT, 'anim.json')) / 1e3:.0f} kB)")
     if qa_dir:
-        qa_sheet(designs, qa_dir)
+        qa_sheet(out_designs, qa_dir)
 
 
 def write_glb(path, designs):

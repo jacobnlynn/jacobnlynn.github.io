@@ -38,16 +38,16 @@ const SWING = 25; // extra turn partway through each rebuild, for movement
 const LOOKS = {
   risograph: {
     lit: true,
-    fill: { structure: 0xbccbf5, actuator: 0xffc2dc, wheel: 0x8fa3e6, detail: 0xf4f1ea, board: 0xf9c6db },
-    edge: { structure: 0x1f4fd8, actuator: 0x1f4fd8, wheel: 0x1f4fd8, detail: 0x1f4fd8, board: 0x1f4fd8 },
+    fill: { structure: 0xbccbf5, actuator: 0xffc2dc, gearbox: 0xff9cc8, wheel: 0x8fa3e6, detail: 0xf4f1ea, board: 0xf9c6db },
+    edge: { structure: 0x1f4fd8, actuator: 0x1f4fd8, gearbox: 0x1f4fd8, wheel: 0x1f4fd8, detail: 0x1f4fd8, board: 0x1f4fd8 },
     edgeOpacity: 0.55,
     shadow: 0x1f4fd8,
     shadowOpacity: 0.18,
   },
   cga: {
     lit: false,
-    fill: { structure: 0x000000, actuator: 0x000000, wheel: 0x000000, detail: 0x000000, board: 0x000000 },
-    edge: { structure: 0x55ffff, actuator: 0xff55ff, wheel: 0xffffff, detail: 0x55ffff, board: 0xffffff },
+    fill: { structure: 0x000000, actuator: 0x000000, gearbox: 0x000000, wheel: 0x000000, detail: 0x000000, board: 0x000000 },
+    edge: { structure: 0x55ffff, actuator: 0xff55ff, gearbox: 0xffffff, wheel: 0xffffff, detail: 0x55ffff, board: 0xffffff },
     edgeOpacity: 1,
     shadow: 0xff55ff,
     shadowOpacity: 0.35,
@@ -148,10 +148,13 @@ const transitions = anim.transitions.map((transition) => {
       ...track,
       holder,
       meshA: track.tA !== undefined ? makePart(track.tA) : null,
-      meshB: track.tB !== undefined && track.tB !== track.tA ? makePart(track.tB) : null,
+      // a second shape only for parts that swap shape; blocks and cylinders stretch instead (m)
+      meshB: track.tB !== undefined && track.tB !== track.tA && !track.m ? makePart(track.tB) : null,
       pos: new THREE.Vector3(),
       quat: new THREE.Quaternion(),
+      size: new THREE.Vector3(1, 1, 1),
     };
+    if (track.m) t.m = new THREE.Vector3(...track.m);
     for (const key of ["pA", "pB", "c", "fly", "rA", "rB"]) if (track[key]) t[key] = new THREE.Vector3(...track[key]);
     for (const key of ["qA", "qB", "rqA", "rqB"]) if (track[key]) t[key] = new THREE.Quaternion(...track[key]);
     if (track.spin) t.spin = new THREE.Vector3(...track.spin);
@@ -182,46 +185,45 @@ function poseTransition(index, u) {
   const transition = transitions[index];
   const ground = THREE.MathUtils.lerp(transition.ground[0], transition.ground[1], smooth(clamp01((u - 0.2) / 0.6)));
   for (const t of transition.tracks) {
-    let scale = 1;
-    let showB = false;
+    t.l = 0;
+    t.scale = 1;
     if (t.k === "stay") {
       t.pos.copy(t.pA);
       t.quat.copy(t.qA);
     } else if (t.k === "move") {
-      const l = easeInOut(clamp01((u - t.s) / t.d));
-      t.l = l;
-      bezier(t.pos, t.pA, t.c, t.pB, l);
-      t.quat.slerpQuaternions(t.qA, t.qB, l);
-      showB = l >= 0.5;
-      if (t.meshB) scale = 1 - 0.3 * Math.sin(Math.PI * clamp01((l - 0.3) / 0.4)); // quick squash while it changes shape
+      t.l = easeInOut(clamp01((u - t.s) / t.d));
+      bezier(t.pos, t.pA, t.c, t.pB, t.l);
+      t.quat.slerpQuaternions(t.qA, t.qB, t.l);
     } else if (t.k === "out" || t.k === "in") {
       const l = clamp01((u - t.s) / t.d);
       const away = t.k === "out" ? l : 1 - l; // 0 = in place, 1 = gone
       const e = easeIn(away);
       t.pos.copy(t.k === "out" ? t.pA : t.pB).addScaledVector(t.fly, e);
       t.quat.copy(t.k === "out" ? t.qA : t.qB).multiply(spinQuat(t.spin, e));
-      scale = away > 0.7 ? 1 - (away - 0.7) / 0.3 : 1;
-      showB = t.k === "in";
+      t.scale = away > 0.7 ? 1 - (away - 0.7) / 0.3 : 1;
+      t.l = t.k === "in" ? 1 : 0;
     }
-    t.showB = showB;
-    t.scale = scale;
   }
-  // parts riding on an actuator follow it
+  // parts riding on an actuator follow it, on the actuator's schedule
   for (const t of transition.tracks) {
     if (t.k !== "ride") continue;
     const carrier = transition.tracks[t.car];
-    const l = carrier.l ?? 0;
-    tmpV.lerpVectors(t.rA, t.rB, l).applyQuaternion(carrier.quat);
+    t.l = carrier.l;
+    tmpV.lerpVectors(t.rA, t.rB, t.l).applyQuaternion(carrier.quat);
     t.pos.copy(carrier.pos).add(tmpV);
-    t.quat.slerpQuaternions(t.rqA, t.rqB, l).premultiply(carrier.quat);
-    t.showB = l >= 0.5;
-    t.scale = 1;
+    t.quat.slerpQuaternions(t.rqA, t.rqB, t.l).premultiply(carrier.quat);
   }
   for (const t of transition.tracks) {
+    // changing shape: blocks/cylinders stretch to their new size; anything else swaps
+    // halfway with a quick squash
+    if (t.m) t.size.set(1, 1, 1).lerp(t.m, t.l);
+    else if (t.meshB) t.size.setScalar(1 - 0.3 * Math.sin(Math.PI * clamp01((t.l - 0.3) / 0.4)));
+    else t.size.set(1, 1, 1);
+    t.showB = t.l >= 0.5;
     t.holder.position.copy(t.pos);
     t.holder.position.y += ground;
     t.holder.quaternion.copy(t.quat);
-    t.holder.scale.setScalar(Math.max(t.scale, 1e-4));
+    t.holder.scale.copy(t.size).multiplyScalar(Math.max(t.scale, 1e-4));
     t.holder.visible = t.scale > 0.001;
     if (t.meshA) t.meshA.visible = !(t.meshB && t.showB);
     if (t.meshB) t.meshB.visible = t.showB;
